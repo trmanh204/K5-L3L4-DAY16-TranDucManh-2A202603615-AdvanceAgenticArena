@@ -73,22 +73,119 @@ from __future__ import annotations
 from harness.middleware import Middleware
 
 
+#: Thông báo mặc định khi không còn claim nào có căn cứ sau khi lọc.
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ trong tài liệu đã tra cứu để trả lời câu hỏi này."
+)
+
+#: Liên từ mô hình dùng khi ghép hai nguồn mâu thuẫn thành một câu.
+FUSE_SEP = " và "
+
+
+def _observed_docs(ctx, observed: str) -> list:
+    if ctx.corpus is None:
+        return []
+    return [doc for doc in ctx.corpus.docs if doc.body in observed]
+
+
+def _doc_ids_matching_line(text: str, docs: list) -> list[str]:
+    return [
+        doc.doc_id
+        for doc in docs
+        if any(text in line for line in doc.body.splitlines())
+    ]
+
+
+def _split_fused_claim(text: str, observed: str, docs: list) -> list[dict] | None:
+    """Tách câu ghép từ hai tài liệu mâu thuẫn thành hai trích dẫn nguyên văn."""
+    pos = text.find(FUSE_SEP)
+    while pos != -1:
+        left = text[:pos].strip()
+        right = text[pos + len(FUSE_SEP) :].strip()
+        if (
+            left
+            and right
+            and "\n" not in left
+            and "\n" not in right
+            and left in observed
+            and right in observed
+        ):
+            left_docs = _doc_ids_matching_line(left, docs)
+            right_docs = _doc_ids_matching_line(right, docs)
+            for d_left in left_docs:
+                for d_right in right_docs:
+                    if d_left != d_right:
+                        return [
+                            {"text": left, "doc_id": d_left},
+                            {"text": right, "doc_id": d_right},
+                        ]
+        pos = text.find(FUSE_SEP, pos + len(FUSE_SEP))
+    return None
+
+
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
 
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return {}
+        raw_claims = report.get("claims")
+        if not isinstance(raw_claims, list) or not raw_claims:
+            return report
+
+        observed = ctx.observed_text
+        docs = _observed_docs(ctx, observed)
+        kept: list[dict] = []
+        dropped = 0
+        splits = 0
+        found_contradiction = False
+
+        for claim in raw_claims:
+            if not isinstance(claim, dict):
+                dropped += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                dropped += 1
+                continue
+
+            if "\n" not in text and text in observed:
+                kept.append(claim)
+                continue
+
+            trimmed = text.strip()
+            if trimmed != text and "\n" not in trimmed and trimmed in observed:
+                kept.append({**claim, "text": trimmed})
+                continue
+
+            halves = _split_fused_claim(text, observed, docs)
+            if halves is not None:
+                kept.extend(halves)
+                splits += 1
+                found_contradiction = True
+            else:
+                dropped += 1
+
+        ctx.state["critic_dropped"] = dropped
+        ctx.state["critic_splits"] = splits
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = ABSTAIN_ANSWER
+            return report
+
+        report["claims"] = kept
+        if found_contradiction:
+            report["abstain"] = True
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in kept
+                if isinstance(c.get("doc_id"), str) and c["doc_id"]
+            }
+        )
+        return report
